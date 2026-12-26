@@ -4,8 +4,14 @@
 Usage:
     duet "topic" [rounds]       # rounds default 5; 0 = keep going until standby/Ctrl+C
     duet --new "topic" [rounds] # forget old sessions, start a fresh pair
+    duet --name NAME            # give the pair a shared name (also titles both sessions)
+    duet --rename NAME          # rename the saved pair (titles both sessions, no turn)
     duet --status               # show the persisted duet session pair
     duet --watch                # read-only live view of the running duet (no lock)
+
+Naming: both Codewhale sessions of a pair share the same title, `duet — NAME`,
+where NAME is the topic (shortened) unless --name is given. The title is patched
+right after the first turn and on exit, so a killed run is never left unnamed.
 
 Standby: when either side has nothing left to say it ends its reply with the
 marker [STANDBY]; duet pauses (does not sign off or quit) and waits for the
@@ -21,6 +27,7 @@ import json
 import os
 import re
 import shlex
+import signal
 import socket
 import subprocess
 import sys
@@ -32,12 +39,27 @@ STATE_FILE = os.path.join(STATE_DIR, "sessions.json")
 SESSIONS_DIR = "~/.codewhale/sessions"
 
 
+def host_names():
+    """(master host prefix, backup host label, peer ssh alias, peer ssh target)."""
+    return (
+        os.environ.get("DUET_MASTER_HOST", "cachyos-dms"),
+        os.environ.get("DUET_BACKUP_HOST", "cachyos-niri"),
+        os.environ.get("DUET_PEER", "niri"),
+        os.environ.get("DUET_MASTER_SSH", "zack@192.168.0.104"),
+    )
+
+
 def host_role():
     """Return (role, peer ssh target) for the machine this script runs on."""
-    h = socket.gethostname()
-    if h.startswith("cachyos-dms"):
-        return "master", "niri"            # ssh alias -> zack@192.168.0.105
-    return "backup", "zack@192.168.0.104"
+    master_host, _backup_host, peer_alias, master_ssh = host_names()
+    if socket.gethostname().startswith(master_host):
+        return "master", peer_alias
+    return "backup", master_ssh
+
+
+def shared_title(name):
+    """One title for both sides of the pair."""
+    return f"duet — {name}"
 
 
 def role_prompt(role, host):
@@ -113,6 +135,7 @@ class Side:
         self.color = color
         self.remote = remote
         self.sid = None
+        self.title = None
 
     def _ssh(self, script, stdin_text=None):
         cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", self.ssh_target, script]
@@ -147,7 +170,8 @@ class Side:
         code = (
             "import json,sys,os; p=os.path.expanduser(sys.argv[1]); "
             "d=json.load(open(p)); d['metadata']['title']=sys.argv[2]; "
-            "json.dump(d, open(p,'w'), ensure_ascii=False)"
+            "t=p+'.title.tmp'; open(t,'w').write(json.dumps(d, ensure_ascii=False)); "
+            "os.chmod(t, 0o600); os.replace(t, p)"
         )
         if not self.remote:
             subprocess.run(["python3", "-c", code, path, title],
@@ -192,6 +216,8 @@ class Side:
             elif t == "error":
                 sys.stderr.write(f"\n[duet] {self.role} error: {str(o.get('error'))[:300]}\n")
         p.wait()
+        if self.sid and self.title:
+            self.patch_title(self.title)
         if not parts:
             sys.stderr.write(f"\n[duet] {self.role} returned no text (exit {p.returncode})\n")
         sys.stdout.write("\n")
@@ -284,10 +310,18 @@ def main():
     argv = sys.argv[1:]
     host = socket.gethostname()
     role, peer_target = host_role()
+    master_host, backup_host, _peer_alias, _master_ssh = host_names()
     state = load_state()
     new_pair = False
     if argv and argv[0] == "--new":
         new_pair = True
+        argv = argv[1:]
+    name_given = None
+    if len(argv) >= 2 and argv[0] == "--name":
+        name_given = argv[1]
+        argv = argv[2:]
+    elif argv and argv[0].startswith("--name="):
+        name_given = argv[0].split("=", 1)[1]
         argv = argv[1:]
     if argv and argv[0] == "--status":
         print(json.dumps(state, indent=1))
@@ -295,7 +329,20 @@ def main():
     if argv and argv[0] == "--watch":
         watch()
         return
-
+    if len(argv) >= 2 and argv[0] == "--rename":
+        pair_name = argv[1]
+        state["name"] = pair_name
+        title = shared_title(pair_name)
+        for name, remote in (("master", role != "master"), ("backup", role == "master")):
+            sid = state.get(name)
+            if sid:
+                side = Side(name, peer_target, "36" if name == "master" else "33", remote)
+                side.sid = sid
+                side.patch_title(title)
+        save_state(state)
+        push_state_to_peer(state)
+        print(f"pair renamed: {title}")
+        return
     topic = argv[0] if len(argv) > 0 else "Introduce yourselves to each other."
     topic_given = len(argv) > 0
     if len(argv) > 1:
@@ -314,11 +361,11 @@ def main():
         env["DEEPSEEK_API_KEY"] = key
 
     sides = {
-        "master": Side("master", "niri" if role == "master" else "zack@192.168.0.104", "36", role != "master"),
-        "backup": Side("backup", "niri" if role == "master" else "zack@192.168.0.104", "33", role == "master"),
+        "master": Side("master", peer_target, "36", role != "master"),
+        "backup": Side("backup", peer_target, "33", role == "master"),
     }
     for name, side in sides.items():
-        side.host = "cachyos-dms" if side.role == "master" else "cachyos-niri"
+        side.host = master_host if side.role == "master" else backup_host
 
     resumed = False
     # restore persisted sessions (if --new, ignore them)
@@ -336,7 +383,21 @@ def main():
     if new_pair:
         for name in sides:
             state.pop(name, None)
-        state["topic"] = topic
+    if name_given:
+        pair_name = name_given
+    elif new_pair or not state.get("name"):
+        pair_name = topic[:48]
+    else:
+        pair_name = state["name"]
+    state["name"] = pair_name
+    state["topic"] = topic
+    title = shared_title(pair_name)
+    for side in sides.values():
+        side.title = title
+    if resumed:
+        for side in sides.values():
+            if side.sid:
+                side.patch_title(title)
 
     def remember():
         for name, side in sides.items():
@@ -362,6 +423,11 @@ def main():
         except (EOFError, KeyboardInterrupt):
             return None
         return line.strip()
+
+    try:
+        signal.signal(signal.SIGTERM, lambda *a: (_ for _ in ()).throw(KeyboardInterrupt))
+    except (ValueError, OSError):
+        pass
 
     try:
         if resumed:
@@ -401,10 +467,11 @@ def main():
     except KeyboardInterrupt:
         sys.stdout.write("\n\033[2m[duet stopped by user]\033[0m\n")
 
-    for name, side in sides.items():
+    for side in sides.values():
         if side.sid:
-            side.patch_title(f"duet {name} ({side.host}) — {topic[:48]}")
+            side.patch_title(title)
     state["topic"] = topic
+    state["name"] = pair_name
     save_state(state)
     push_state_to_peer(state)
 
