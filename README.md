@@ -136,7 +136,9 @@ A 3:56 user-manual video (voice-over, subtitles, live side-by-side terminals):
 ## Roadmap — three or more machines + shared scratchpad
 
 The to-do for turning a duet into a **cowork** (N agents, one shared workspace)
-is in [ROADMAP.md](ROADMAP.md).
+is in [ROADMAP.md](ROADMAP.md). The next act has a home of its own:
+[chorus](https://github.com/Zack-evo/chorus) — duet is two voices, a chorus is
+many; the scored plan is [SCORE.md](https://github.com/Zack-evo/chorus/blob/main/SCORE.md).
 
 ## License
 
