@@ -1,0 +1,417 @@
+#!/usr/bin/env python3
+"""duet — two Codewhale instances (master + backup) talk live in your terminal.
+
+Usage:
+    duet "topic" [rounds]       # rounds default 5; 0 = keep going until standby/Ctrl+C
+    duet --new "topic" [rounds] # forget old sessions, start a fresh pair
+    duet --status               # show the persisted duet session pair
+    duet --watch                # read-only live view of the running duet (no lock)
+
+Standby: when either side has nothing left to say it ends its reply with the
+marker [STANDBY]; duet pauses (does not sign off or quit) and waits for the
+human — type a message + Enter to continue, or Ctrl+C to quit.
+
+Run from either machine: the local box is one side, the peer is reached over SSH
+(master cachyos-dms -> `ssh niri`; backup cachyos-niri -> `ssh zack@192.168.0.104`).
+One persistent Codewhale session per side is stored in
+~/.local/state/duet/sessions.json and resumed (--resume) on every turn, so
+repeat launches continue the same pair instead of creating new sessions.
+"""
+import json
+import os
+import re
+import shlex
+import socket
+import subprocess
+import sys
+import time
+
+TURN_TIMEOUT = 180
+STATE_DIR = os.path.expanduser("~/.local/state/duet")
+STATE_FILE = os.path.join(STATE_DIR, "sessions.json")
+SESSIONS_DIR = "~/.codewhale/sessions"
+
+
+def host_role():
+    """Return (role, peer ssh target) for the machine this script runs on."""
+    h = socket.gethostname()
+    if h.startswith("cachyos-dms"):
+        return "master", "niri"            # ssh alias -> zack@192.168.0.105
+    return "backup", "zack@192.168.0.104"
+
+
+def role_prompt(role, host):
+    partner = "backup" if role == "master" else "master"
+    return (
+        f"You are the {role} machine Codewhale ({host}); your partner is the "
+        f"{partner} machine Codewhale. This is a live two-agent conversation. "
+        "Rules: stay in character, reply to your partner's last message directly, "
+        "advance the topic with a concrete point or question, 1-3 sentences. "
+        "When there is genuinely nothing left for you two to do for now, do NOT "
+        "sign off or end the conversation — stay on standby: end your reply with "
+        "the exact marker [STANDBY] on its own line, meaning you stay ready for "
+        "the human's next call. The human supervising decides when to stop. "
+        "Do not call any tools; plain text only."
+    )
+
+
+def is_standby(text):
+    """True only when [STANDBY] is sent as its own marker line (not quoted in prose)."""
+    for line in (text or "").splitlines():
+        s = line.strip().strip("*`_ ").upper()
+        if s in ("[STANDBY]", "STANDBY"):
+            return True
+    return False
+
+
+def load_deepseek_key():
+    if os.environ.get("DEEPSEEK_API_KEY"):
+        return os.environ["DEEPSEEK_API_KEY"]
+    try:
+        text = open(os.path.expanduser("~/.zshrc")).read()
+    except OSError:
+        return None
+    m = re.search(r'^\s*export\s+DEEPSEEK_API_KEY=["\']?([^"\'\s]+)', text, re.M)
+    return m.group(1) if m else None
+
+
+def load_state():
+    try:
+        return json.load(open(STATE_FILE))
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def save_state(state):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(state, f, indent=1)
+    os.replace(tmp, STATE_FILE)
+    os.chmod(STATE_FILE, 0o600)
+
+
+def push_state_to_peer(state):
+    """Best-effort: mirror the duet pair to the peer so `duet --watch` works there."""
+    role, peer = host_role()
+    try:
+        subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4", peer,
+             "mkdir -p ~/.local/state/duet && cat > ~/.local/state/duet/sessions.json "
+             "&& chmod 600 ~/.local/state/duet/sessions.json"],
+            input=json.dumps(state, indent=1), text=True, timeout=10,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+class Side:
+    def __init__(self, role, ssh_target, color, remote):
+        self.role = role
+        self.ssh_target = ssh_target
+        self.color = color
+        self.remote = remote
+        self.sid = None
+
+    def _ssh(self, script, stdin_text=None):
+        cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", self.ssh_target, script]
+        p = subprocess.Popen(cmd, stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        out, _ = p.communicate(stdin_text.encode() if stdin_text is not None else None)
+        return p.returncode, out.decode(errors="replace")
+
+    def session_exists(self, sid):
+        path = f"{SESSIONS_DIR}/{sid}.json"
+        if not self.remote:
+            return os.path.exists(os.path.expanduser(path))
+        rc, _ = self._ssh(f"test -f {path}")
+        return rc == 0
+
+    def build_cmd(self, extra_args):
+        local = ["codewhale", "exec", "--no-tools", "--output-format", "stream-json",
+                 *extra_args, "--prompt-file", "-"]
+        if not self.remote:
+            return local
+        remote_cmd = " ".join(shlex.quote(x) for x in local)
+        script = (
+            'eval "$(grep -m1 \'^export DEEPSEEK_API_KEY\' ~/.zshrc 2>/dev/null)"; '
+            f"exec {remote_cmd}"
+        )
+        return ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", self.ssh_target, script]
+
+    def patch_title(self, title):
+        if not self.sid:
+            return
+        path = f"{SESSIONS_DIR}/{self.sid}.json"
+        code = (
+            "import json,sys,os; p=os.path.expanduser(sys.argv[1]); "
+            "d=json.load(open(p)); d['metadata']['title']=sys.argv[2]; "
+            "json.dump(d, open(p,'w'), ensure_ascii=False)"
+        )
+        if not self.remote:
+            subprocess.run(["python3", "-c", code, path, title],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            script = ("python3 -c " + shlex.quote(code) + " "
+                      + shlex.quote(path) + " " + shlex.quote(title))
+            self._ssh(script)
+
+    def say(self, prompt, env):
+        extra = ["--append-system-prompt", role_prompt(self.role, self.host)]
+        if self.sid:
+            extra = ["--resume", self.sid] + extra
+        p = subprocess.Popen(
+            self.build_cmd(extra), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, text=True, bufsize=1, env=env,
+        )
+        try:
+            p.stdin.write(prompt)
+            p.stdin.close()
+        except BrokenPipeError:
+            pass
+        parts = []
+        deadline = time.time() + TURN_TIMEOUT
+        for line in p.stdout:
+            if time.time() > deadline:
+                p.kill()
+                break
+            try:
+                o = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            t = o.get("type")
+            if t == "content":
+                chunk = o.get("content") or ""
+                if chunk:
+                    sys.stdout.write(chunk)
+                    sys.stdout.flush()
+                    parts.append(chunk)
+            elif t == "session_capture":
+                self.sid = o.get("saved_session_id") or self.sid
+            elif t == "error":
+                sys.stderr.write(f"\n[duet] {self.role} error: {str(o.get('error'))[:300]}\n")
+        p.wait()
+        if not parts:
+            sys.stderr.write(f"\n[duet] {self.role} returned no text (exit {p.returncode})\n")
+        sys.stdout.write("\n")
+        sys.stdout.flush()
+        return "".join(parts).strip()
+
+
+def _assistant_text(msg):
+    c = msg.get("content")
+    if isinstance(c, list):
+        return "".join(b.get("text", "") for b in c
+                       if isinstance(b, dict) and b.get("type") == "text").strip()
+    return str(c).strip() if c else ""
+
+
+def _fetch_session(remote, ssh_target, sid):
+    path = f"{SESSIONS_DIR}/{sid}.json"
+    if not remote:
+        try:
+            return json.load(open(os.path.expanduser(path)))
+        except (OSError, json.JSONDecodeError):
+            return None
+    p = subprocess.run(
+        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", ssh_target, f"cat {path}"],
+        capture_output=True, text=True,
+    )
+    if p.returncode != 0:
+        return None
+    try:
+        return json.loads(p.stdout)
+    except json.JSONDecodeError:
+        return None
+
+
+def _assistant_texts(doc):
+    return [_assistant_text(m) for m in (doc or {}).get("messages", [])
+            if m.get("role") == "assistant" and _assistant_text(m)]
+
+
+def watch():
+    """Read-only live view: tails both session files, prints new replies.
+
+    Polls the state file so it can be started before a pair exists (it waits),
+    and follows a new pair automatically if the running duet switches pair.
+    """
+    role, peer_target = host_role()
+    cur_pair = None
+    seen = {}
+    waiting_printed = False
+    try:
+        while True:
+            state = load_state()
+            msid, bsid = state.get("master"), state.get("backup")
+            if not (msid and bsid):
+                if not waiting_printed:
+                    print("\033[2m[duet --watch] waiting for a duet pair...\033[0m")
+                    sys.stdout.flush()
+                    waiting_printed = True
+                time.sleep(2)
+                continue
+            waiting_printed = False
+            pair = (msid, bsid)
+            sides = [
+                ("master", "36", role != "master", peer_target, msid),
+                ("backup", "33", role == "master", peer_target, bsid),
+            ]
+            if pair != cur_pair:
+                cur_pair = pair
+                seen = {name: 0 for name, *_ in sides}
+                print(f"\n\033[2m[duet --watch] master={msid[:8]} backup={bsid[:8]} — Ctrl+C to stop\033[0m")
+                sys.stdout.flush()
+            for name, color, remote, target, sid in sides:
+                texts = _assistant_texts(_fetch_session(remote, target, sid))
+                if seen.get(name, 0) == 0 and len(texts) > 6:
+                    # attaching to an existing long conversation: show its tail only
+                    start = len(texts) - 6
+                else:
+                    start = seen.get(name, 0)
+                if len(texts) > start:
+                    for t in texts[start:]:
+                        sys.stdout.write(f"\n\033[1;{color}m[{name}]\033[0m {t}\n")
+                    sys.stdout.flush()
+                seen[name] = len(texts)
+            time.sleep(2.5)
+    except KeyboardInterrupt:
+        print("\n\033[2m[watching stopped]\033[0m")
+
+
+def main():
+    argv = sys.argv[1:]
+    host = socket.gethostname()
+    role, peer_target = host_role()
+    state = load_state()
+    new_pair = False
+    if argv and argv[0] == "--new":
+        new_pair = True
+        argv = argv[1:]
+    if argv and argv[0] == "--status":
+        print(json.dumps(state, indent=1))
+        return
+    if argv and argv[0] == "--watch":
+        watch()
+        return
+
+    topic = argv[0] if len(argv) > 0 else "Introduce yourselves to each other."
+    topic_given = len(argv) > 0
+    if len(argv) > 1:
+        try:
+            rounds = int(argv[1])
+        except ValueError:
+            sys.exit(f"rounds must be an integer, got {argv[1]!r}")
+    else:
+        rounds = 5
+    if rounds < 0:
+        rounds = 0  # 0 = until Ctrl+C
+
+    env = dict(os.environ)
+    key = load_deepseek_key()
+    if key:
+        env["DEEPSEEK_API_KEY"] = key
+
+    sides = {
+        "master": Side("master", "niri" if role == "master" else "zack@192.168.0.104", "36", role != "master"),
+        "backup": Side("backup", "niri" if role == "master" else "zack@192.168.0.104", "33", role == "master"),
+    }
+    for name, side in sides.items():
+        side.host = "cachyos-dms" if side.role == "master" else "cachyos-niri"
+
+    resumed = False
+    # restore persisted sessions (if --new, ignore them)
+    if not new_pair:
+        for name, side in sides.items():
+            sid = state.get(name)
+            if sid and side.session_exists(sid):
+                side.sid = sid
+                resumed = True
+            elif sid:
+                sys.stderr.write(f"[duet] stored {name} session {sid[:8]} is gone, starting fresh\n")
+        if state.get("topic") and not topic_given:
+            topic = state["topic"]  # keep one title for the whole duet pair
+
+    if new_pair:
+        for name in sides:
+            state.pop(name, None)
+        state["topic"] = topic
+
+    def remember():
+        for name, side in sides.items():
+            if side.sid:
+                state[name] = side.sid
+        save_state(state)
+        push_state_to_peer(state)
+
+    def turn(side, prompt):
+        sys.stdout.write(f"\n\033[1;{side.color}m[{side.role}]\033[0m ")
+        sys.stdout.flush()
+        text = side.say(prompt, env)
+        remember()
+        return text
+
+    def human_pause(who):
+        sys.stdout.write(
+            f"\n\033[2m[{who} is on standby — the human decides when to continue: "
+            "type a message + Enter, or Ctrl+C to quit]\033[0m\n")
+        sys.stdout.flush()
+        try:
+            line = input("duet> ")
+        except (EOFError, KeyboardInterrupt):
+            return None
+        return line.strip()
+
+    try:
+        if resumed:
+            opener = (f'The human says about "{topic}": continue the ongoing conversation with backup '
+                      "from where you left off — don't repeat what was already settled.")
+        else:
+            opener = (f"The human wants you two to talk about: {topic}\n"
+                      "Open the discussion with your first remark to backup.")
+        m = turn(sides["master"], opener)
+        i = 0
+        while rounds == 0 or i < rounds:
+            if is_standby(m):
+                h = human_pause("master")
+                if h is None:
+                    break
+                prompt = (f'Human says: "{h}"\nReply to the human and keep the conversation going with backup.'
+                          if h else "The human asked you two to continue. Reply to backup and push the topic forward.")
+            else:
+                prompt = f'Master says: "{m}"\nReply to master and push the topic forward.'
+            b = turn(sides["backup"], prompt)
+            if not b:
+                break
+            if rounds != 0 and i == rounds - 1:
+                break
+            if is_standby(b):
+                h = human_pause("backup")
+                if h is None:
+                    break
+                prompt = (f'Human says: "{h}"\nReply to the human and keep the conversation going with master.'
+                          if h else "The human asked you two to continue. Reply to backup and push the topic forward.")
+            else:
+                prompt = f'Backup says: "{b}"\nReply to backup and push the topic forward.'
+            m = turn(sides["master"], prompt)
+            if not m:
+                break
+            i += 1
+    except KeyboardInterrupt:
+        sys.stdout.write("\n\033[2m[duet stopped by user]\033[0m\n")
+
+    for name, side in sides.items():
+        if side.sid:
+            side.patch_title(f"duet {name} ({side.host}) — {topic[:48]}")
+    state["topic"] = topic
+    save_state(state)
+    push_state_to_peer(state)
+
+    print("\n\033[2m[duet — master session %s, backup session %s | resume with: duet %s]\033[0m"
+          % (sides["master"].sid, sides["backup"].sid,
+             shlex.quote(topic)))
+
+
+if __name__ == "__main__":
+    main()
